@@ -301,12 +301,36 @@ public final class AppleNativeEngine {
         return kind == 'i' || kind == 'l' || kind == 'r' || kind == 'p';
     }
 
-    /** webplayback 请求体。目录曲目用字符串形式的 salableAdamId，资料库用 universalLibraryId。 */
+    /**
+     * webplayback 请求体。目录曲目的 {@code salableAdamId} 必须是 JSON 数字：
+     * 带引号的字符串在 MZFinance 里绑不上 long，商店回
+     * {@code failureType=1010 / MZFinance.NoSalableAdamId_message}。
+     * 资料库 id 仍用 {@code universalLibraryId} 字符串。
+     *
+     * @param numericAdamId 目录 id 为纯数字时写成数字；false 时改写成字符串，供 1010 再试一次
+     */
     static String playbackBody(String songId) {
+        return playbackBody(songId, true);
+    }
+
+    static String playbackBody(String songId, boolean numericAdamId) {
         JsonObject body = new JsonObject();
-        if (isLibraryId(songId)) body.addProperty("universalLibraryId", songId);
-        else body.addProperty("salableAdamId", songId);
+        if (isLibraryId(songId)) {
+            body.addProperty("universalLibraryId", songId);
+        } else if (numericAdamId && isDecimalId(songId)) {
+            body.addProperty("salableAdamId", Long.parseLong(songId));
+        } else {
+            body.addProperty("salableAdamId", songId == null ? "" : songId);
+        }
         return body.toString();
+    }
+
+    static boolean isDecimalId(String songId) {
+        if (songId == null || songId.isEmpty() || songId.length() > 18) return false;
+        for (int i = 0; i < songId.length(); i++) {
+            if (!Character.isDigit(songId.charAt(i))) return false;
+        }
+        return songId.charAt(0) != '0';
     }
 
     static String licenseBody(String challengeB64, String keyUri, String licenseSongId, boolean library) {
@@ -382,35 +406,41 @@ public final class AppleNativeEngine {
 
     private static WebPlayback requestWebPlayback(HttpClient client, String token, String mut,
                                                   String songId) throws Exception {
-        String body = playbackBody(songId);
+        String numeric = playbackBody(songId, true);
+        String quoted = playbackBody(songId, false);
+        String[] bodies = numeric.equals(quoted) ? new String[]{numeric} : new String[]{numeric, quoted};
         String last = null;
         for (String url : new String[]{WEBPLAYBACK_URL, WEBPLAYBACK_FALLBACK_URL}) {
-            HttpResponse<String> resp = null;
-            IOException transport = null;
-            try {
-                resp = postJson(client, url, token, mut, body);
-            } catch (InterruptedException interrupted) {
-                throw interrupted;
-            } catch (IOException error) {
-                transport = error;
-            }
-            int status;
-            String answered;
-            if (resp == null) {
-                answered = curlPostJson(url, token, mut, body);
-                if (answered == null) {
-                    last = "webplayback 连接失败: "
-                            + (transport == null ? "curl 无响应" : transport.getMessage());
-                    continue;
+            for (String body : bodies) {
+                HttpResponse<String> resp = null;
+                IOException transport = null;
+                try {
+                    resp = postJson(client, url, token, mut, body);
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
+                } catch (IOException error) {
+                    transport = error;
                 }
-                status = 200;
-            } else {
-                status = resp.statusCode();
-                answered = resp.body();
+                int status;
+                String answered;
+                if (resp == null) {
+                    answered = curlPostJson(url, token, mut, body);
+                    if (answered == null) {
+                        last = "webplayback 连接失败: "
+                                + (transport == null ? "curl 无响应" : transport.getMessage());
+                        break;
+                    }
+                    status = 200;
+                } else {
+                    status = resp.statusCode();
+                    answered = resp.body();
+                }
+                WebPlayback parsed = interpretWebPlayback(status, answered, songId);
+                if (parsed.streamUrl != null || parsed.terminal) return parsed;
+                last = parsed.failure;
+                // 1010 = 商店没认出 salableAdamId。数字形式被拒时再试字符串，其它拒绝换主机。
+                if (parsed.failure == null || !parsed.failure.contains("failureType=1010")) break;
             }
-            WebPlayback parsed = interpretWebPlayback(status, answered, songId);
-            if (parsed.streamUrl != null || parsed.terminal) return parsed;
-            last = parsed.failure;
         }
         return WebPlayback.fail(last == null ? "webplayback 无响应" : last, false);
     }
@@ -532,12 +562,21 @@ public final class AppleNativeEngine {
         if ("-1".equals(code)) {
             return "failureType=-1 会话未被接受(请到音源页重新导入 music.apple.com 的 cookies)";
         }
-        String message = text(json, "message");
-        if (message.isEmpty()) message = text(json, "customerMessage");
+        if ("1010".equals(code)) {
+            return "failureType=1010 商店没有收到可售曲目编号"
+                    + (messageOf(json).isEmpty() ? "" : "," + messageOf(json));
+        }
+        String message = messageOf(json);
         if (!message.isEmpty()) {
             return "failureType=" + code + "," + message.substring(0, Math.min(80, message.length()));
         }
         return "failureType=" + code + "(可能风控/会话过期)";
+    }
+
+    private static String messageOf(JsonObject json) {
+        String message = text(json, "message");
+        if (message.isEmpty()) message = text(json, "customerMessage");
+        return message;
     }
 
     /** 非空才算拒绝。空串、null、0 都是成功响应里的占位。 */
