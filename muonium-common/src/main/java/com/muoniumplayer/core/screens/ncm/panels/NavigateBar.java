@@ -1484,6 +1484,8 @@ public class NavigateBar extends NCMPanel {
         if (platform == MusicPlatform.BILIBILI) return MusicBrandIcons.BILIBILI_MONOGRAM;
         if (platform == MusicPlatform.QISHUI) return MusicBrandIcons.QISHUI_MONOGRAM;
         if (platform == MusicPlatform.SPOTIFY) return MusicBrandIcons.SPOTIFY_MONOGRAM;
+        if (platform == MusicPlatform.APPLE) return MusicBrandIcons.APPLE_MONOGRAM;
+        if (platform == MusicPlatform.KUGOU) return MusicBrandIcons.KUGOU_MONOGRAM;
         if (platform == MusicPlatform.BODIAN) return "点";
         return MusicBrandIcons.NETEASE_CLOUD_MUSIC;
     }
@@ -1494,6 +1496,8 @@ public class NavigateBar extends NCMPanel {
         if (platform == MusicPlatform.BILIBILI) return FontManager.pf12bold;
         if (platform == MusicPlatform.QISHUI) return FontManager.pf12bold;
         if (platform == MusicPlatform.SPOTIFY) return FontManager.pf12bold;
+        if (platform == MusicPlatform.APPLE) return FontManager.pf12bold;
+        if (platform == MusicPlatform.KUGOU) return FontManager.pf12bold;
         if (platform == MusicPlatform.BODIAN) return FontManager.pf12bold;
         return FontManager.musicBrand16;
     }

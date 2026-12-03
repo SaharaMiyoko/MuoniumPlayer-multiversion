@@ -196,7 +196,7 @@ public final class FfmpegNativeAssetsImpl {
                 Path lockPath = version.resolve("." + platform + ".lock");
                 try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
                         StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-                     FileLock ignored = channel.lock()) {
+                     FileLock ignored = NativeFileLocks.lock(channel)) {
                     Path result = install(pack, slot, flight, version, directory);
                     state = new FfmpegNativeAssets.Snapshot(FfmpegNativeAssets.Phase.READY, 100, platform, null, result);
                     synchronized (slot) { slot.attempts = 0; slot.failure = null; }

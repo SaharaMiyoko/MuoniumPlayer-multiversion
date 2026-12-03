@@ -11,9 +11,10 @@ import com.muoniumplayer.party.ui.PartyIcons;
 /** 音乐源页。选择立即应用并由控制器持久化。 */
 public final class SourceStep implements OnboardingStepView {
     private static final MusicPlatform[] PLATFORMS = {
-            MusicPlatform.NETEASE, MusicPlatform.QQ, MusicPlatform.KUGOU,
-            MusicPlatform.YOUTUBE, MusicPlatform.BILIBILI, MusicPlatform.QISHUI,
-            MusicPlatform.BODIAN, MusicPlatform.GD
+            MusicPlatform.NETEASE, MusicPlatform.QQ, MusicPlatform.BODIAN,
+            MusicPlatform.KUGOU, MusicPlatform.YOUTUBE, MusicPlatform.BILIBILI,
+            MusicPlatform.QISHUI, MusicPlatform.SPOTIFY, MusicPlatform.APPLE,
+            MusicPlatform.GD
     };
 
     /** 两列排得下所需的最小内容带宽：再窄就退成一列。 */
@@ -69,7 +70,7 @@ public final class SourceStep implements OnboardingStepView {
         // 这句说明有 60 来字，窄档下比整条内容带还宽 —— 按可用宽截断，
         // 而不是让它一路画到面板外边（那才是「文字重叠 / 溢出」最直观的一处）。
         OnboardingUi.drawTextReserving(OnboardingUi.metric().bodyFont(),
-                "YouTube 与哔哩哔哩无需登录；汽水音乐需用外部工具（网盘 / QQ群）获取 Cookie 登录；GD 沿用现有配置。",
+                "YouTube、哔哩哔哩可直接搜索。Spotify 与 Apple Music 的歌单需要登录；Apple 完整播放还要导入 cookies。",
                 x + 22, noteY, x + width, 0, OnboardingUi.textMuted());
     }
 
