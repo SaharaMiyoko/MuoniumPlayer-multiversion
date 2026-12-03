@@ -91,6 +91,13 @@ class SidebarSourceSwitchStaticTest {
         int qq = row.indexOf("MusicPlatform.QQ");
         int bodian = row.indexOf("MusicPlatform.BODIAN");
         assertTrue(qq >= 0 && bodian > qq, "波点入口应紧跟在 QQ 音乐后面");
+        assertTrue(source.contains("MusicPlatform.APPLE") && source.contains("() -> 16.0"),
+                "音源方格的选中勾要钉在右上，不能垂直居中压住标题");
+        String nav = read(NAV);
+        int appleGlyph = nav.indexOf("MusicPlatform.APPLE) return MusicBrandIcons.APPLE_MONOGRAM");
+        int neteaseFallback = nav.indexOf("return MusicBrandIcons.NETEASE_CLOUD_MUSIC");
+        assertTrue(appleGlyph >= 0 && appleGlyph < neteaseFallback,
+                "Apple Music 的字标回退不能画成网易云");
         String appIcons = read(ProjectPaths.sourceFile(Paths.get(
                 "com", "muoniumplayer", "core", "rendering", "AppStoreBrandIcons.java")));
         assertTrue(appIcons.contains("/muonium/textures/brands/qqmusic.jpg")

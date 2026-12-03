@@ -3301,6 +3301,26 @@ public class CloudMusic implements SharedConstants {
         }
 
         /**
+         * 播放线程上残留的中断位会让后面的 {@code FileChannel.lock} 直接抛
+         * {@code FileLockInterruptionException}，这首歌的解码永远起不来。
+         * 逻辑取消只看 {@link PlayThread#cancelled}；位是某次 HTTP 收尾留下来的就清掉。
+         * 别的线程被中断仍然按取消处理。
+         */
+        private static void absorbStaleInterruptUnlessCancelled() {
+            Thread current = Thread.currentThread();
+            if (current instanceof PlayThread play) {
+                if (play.cancelled.get()) {
+                    throw new IllegalStateException("Audio preparation cancelled");
+                }
+                Thread.interrupted();
+                return;
+            }
+            if (current.isInterrupted()) {
+                throw new IllegalStateException("Audio preparation cancelled");
+            }
+        }
+
+        /**
  * CDN URL 声明的格式并不总是服务器实际返回的容器。尤其是观察到一些无损
  * 网易云 URL 在报告 MP3 类型的同时返回 FLAC 字节。SoundFile 按扩展名选择解码器，
  * 所以缓存扩展名必须跟随下载到的字节，而不是上报的 URL 类型。
@@ -3352,7 +3372,7 @@ public class CloudMusic implements SharedConstants {
             if (!downloadIfMissing) return cachedAudioFileLocked(playUrl, type, song, quality, false, false, isolatedQuality);
             // 手动点歌可能与自动预取命中同一曲；复用在途缓存，而不是互删同一个 .download。
             synchronized (audioPreparationLock(song, playUrl)) {
-                if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Audio preparation cancelled");
+                absorbStaleInterruptUnlessCancelled();
                 return cachedAudioFileLocked(playUrl, type, song, quality, downloadIfMissing, forceReload, isolatedQuality);
             }
         }
@@ -3488,7 +3508,7 @@ public class CloudMusic implements SharedConstants {
         static File resolvePlayableAudioFile(File sourceFile, Music song) {
             // 文件 PCM 缓存只能有一个写入者；锁在准备结束就释放，不包含模型分析。
             synchronized (audioPreparationLock(song, sourceFile.getAbsolutePath())) {
-                if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Audio preparation cancelled");
+                absorbStaleInterruptUnlessCancelled();
                 return resolvePlayableAudioFileLocked(sourceFile, song);
             }
         }

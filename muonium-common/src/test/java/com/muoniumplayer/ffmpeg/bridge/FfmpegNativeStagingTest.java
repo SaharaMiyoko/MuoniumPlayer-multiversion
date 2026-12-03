@@ -4,9 +4,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
@@ -35,6 +38,18 @@ class FfmpegNativeStagingTest {
         assertEquals(2, roots.size());
         assertEquals("/data/user/0/jre/lib/server", FfmpegNativeStaging.jvmDirectory("1-2 r-xp 0 0 0 /data/user/0/jre/lib/server/libjvm.so"));
     }
+    @Test void staleInterruptDoesNotFailTheNativeFileLock() throws Exception {
+        Path lockFile = temp.resolve("native.lock");
+        Thread.currentThread().interrupt();
+        try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock held = NativeFileLocks.lock(channel)) {
+            assertNotNull(held);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     @Test void desktopKeepsVerifiedInstallDirectory() throws Exception {
         assertEquals(temp, FfmpegNativeStaging.prepare(temp, "linux-x86_64"));
     }

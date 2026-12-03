@@ -3,11 +3,9 @@ package com.muoniumplayer.core.ncm.apple;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.muoniumplayer.core.ncm.apple.media.AppleCencDecryptor;
+import com.google.gson.JsonParser;
 import com.muoniumplayer.core.ncm.apple.media.AppleSongAssembler;
 import com.muoniumplayer.core.ncm.apple.protocol.AppleWidevineCdm;
-import com.muoniumplayer.core.settings.ConfigPaths;
-import com.muoniumplayer.core.utils.other.multithreading.MultiThreadingUtil;
 
 import java.io.File;
 import java.io.IOException;
@@ -19,11 +17,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 纯 Java 播放引擎：webplayback → ctrp256 流 → Widevine license → CENC 解密 →
@@ -31,15 +29,27 @@ import java.util.regex.Pattern;
  * 缓存键位契约与试听兜底链对齐，供
  * {@code CloudMusic.cachedAudioFileLocked} 的 muonium-apple:// 分派点选择优先走本引擎。
  *
+ * <p>取流契约对齐网页播放器（Sonora 同一条）：{@code play.music.apple.com} 的 webPlayback，
+ * 账号态放在 {@code x-apple-music-user-token}（值就是 cookies 里的 media-user-token），
+ * 空的 {@code failureType} 不是拒绝。itunes 主机只在 music 主机连不上时再试一次。</p>
+ *
  * <p>失败语义：返回 null 并把归因写入 {@link #lastFailureDetail()}，
  * 上层照旧走「备用引擎 → 换源 → 试听兜底」链。</p>
  */
 public final class AppleNativeEngine {
 
-    private static final String WEBPLAYBACK_URL =
+    /** 网页播放器现在问的主机。itunes 那台只作连不上时的退路。 */
+    static final String WEBPLAYBACK_URL =
+            "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
+    static final String WEBPLAYBACK_FALLBACK_URL =
             "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
     private static final String LICENSE_URL =
             "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense";
+    /** Widevine 在 HLS 里的 KEYFORMAT。FairPlay 的 skd:// 不走这条。 */
+    private static final String WIDEVINE_KEY_FORMAT =
+            "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+    private static final String FLAVOR_256 = "28:ctrp256";
+    private static final String FLAVOR_64 = "32:ctrp64";
     private static final int LICENSE_TIMEOUT_MILLIS = 60_000;
 
     /** 同曲缓存键单飞（分键避免互堵）。 */
@@ -103,7 +113,7 @@ public final class AppleNativeEngine {
         }
         byte[] wvd = wvdDeviceBytes();
         if (wvd == null) return null;
-        String mediaUserToken = extractMediaUserToken(cookies);
+        String mediaUserToken = headerSafeToken(extractMediaUserToken(cookies));
         if (mediaUserToken.isEmpty()) {
             recordFailure("cookies 里没有 media-user-token");
             return null;
@@ -144,30 +154,38 @@ public final class AppleNativeEngine {
     }
 
     private static String extractMediaUserToken(byte[] cookiesText) {
-        for (String line : new String(cookiesText, StandardCharsets.UTF_8).split("\n")) {
-            if (line.startsWith("#") || line.trim().isEmpty()) continue;
-            String[] cols = line.split("\t");
-            if (cols.length >= 7 && "media-user-token".equals(cols[5])) return cols[6].trim();
-        }
-        return "";
+        // #HttpOnly_ 前缀行仍是有效 cookie；自己按 # 丢掉会把真实导出的账号态判成没登录。
+        return AppleCookieSupport.parse(new String(cookiesText, StandardCharsets.UTF_8)).mediaUserToken;
     }
 
-    // ── HTTP(play.itunes 双端点:HttpClient 被指纹拒时回落系统 curl) ──────────
+    /** 头值里不允许换行或引号，否则会把请求行拆开。 */
+    private static String headerSafeToken(String token) {
+        if (token == null) return "";
+        String trimmed = token.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch <= ' ' || ch == '"' || ch == '\'') return "";
+        }
+        return trimmed;
+    }
+
+    // ── HTTP：账号态走 x-apple-music-user-token，JVM 被拒时回落系统 curl ────────
 
     private static HttpResponse<String> postJson(HttpClient client, String url,
                                                  String token, String mut, String body)
             throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+        HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofMillis(LICENSE_TIMEOUT_MILLIS))
                 .header("Authorization", "Bearer " + token)
                 .header("Origin", AppleApiClient.HOMEPAGE_ORIGIN)
                 .header("Referer", AppleApiClient.HOMEPAGE_ORIGIN + "/")
                 .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
                 .header("User-Agent", AppleHttp.USER_AGENT)
-                .header("Cookie", "media-user-token=" + mut)
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
-                .build();
-        return client.send(req, HttpResponse.BodyHandlers.ofString());
+                .header("x-apple-music-user-token", mut)
+                .header("media-user-token", mut)
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        return client.send(req.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     /** curl 兜底:POST body 经 stdin 传入,返回响应体;非 2xx 返回 null。 */
@@ -175,192 +193,274 @@ public final class AppleNativeEngine {
             throws IOException, InterruptedException {
         String curl = resolveCurl();
         if (curl == null) {
-            recordFailure("license 传输找不到 curl(Win10+ 自带 System32\\curl.exe)");
+            recordFailure("播放请求找不到 curl(Win10+ 自带 System32\\curl.exe)");
             return null;
         }
         Path payload = Files.createTempFile("muonium-apple-license-", ".json");
-        Files.write(payload, body.getBytes(StandardCharsets.UTF_8));
-        Process proc = new ProcessBuilder(curl, "-s", "--connect-timeout", "15",
-                "--max-time", "60", "-w", "\n%{http_code}", url,
-                "--data-binary", "@" + payload.toAbsolutePath(),
-                "-H", "Authorization: Bearer " + token,
-                "-H", "Origin: " + AppleApiClient.HOMEPAGE_ORIGIN,
-                "-H", "Referer: " + AppleApiClient.HOMEPAGE_ORIGIN + "/",
-                "-H", "Content-Type: application/json",
-                "-H", "User-Agent: " + AppleHttp.USER_AGENT,
-                "-H", "Cookie: media-user-token=" + mut).start();
-        byte[] out;
-        try (var in = proc.getInputStream()) {
-            out = in.readAllBytes();
+        try {
+            Files.write(payload, body.getBytes(StandardCharsets.UTF_8));
+            Process proc = new ProcessBuilder(curl, "-s", "--connect-timeout", "15",
+                    "--max-time", "60", "-w", "\n%{http_code}", url,
+                    "--data-binary", "@" + payload.toAbsolutePath(),
+                    "-H", "Authorization: Bearer " + token,
+                    "-H", "Origin: " + AppleApiClient.HOMEPAGE_ORIGIN,
+                    "-H", "Referer: " + AppleApiClient.HOMEPAGE_ORIGIN + "/",
+                    "-H", "Content-Type: application/json",
+                    "-H", "Accept: application/json",
+                    "-H", "User-Agent: " + AppleHttp.USER_AGENT,
+                    "-H", "x-apple-music-user-token: " + mut,
+                    "-H", "media-user-token: " + mut).start();
+            byte[] out;
+            try (var in = proc.getInputStream()) {
+                out = in.readAllBytes();
+            }
+            String err;
+            try (var ein = proc.getErrorStream()) {
+                err = new String(ein.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            if (!proc.waitFor(70, java.util.concurrent.TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                recordFailure("播放请求 curl 超时");
+                return null;
+            }
+            if (proc.exitValue() != 0) {
+                recordFailure("播放请求 curl exit=" + proc.exitValue()
+                        + (err.isBlank() ? "" : " stderr=" + err.trim()));
+                return null;
+            }
+            String text = new String(out, StandardCharsets.UTF_8);
+            int sep = text.lastIndexOf('\n');
+            String httpCode = sep >= 0 ? text.substring(sep + 1).trim() : "";
+            String respBody = sep >= 0 ? text.substring(0, sep) : text;
+            if (!httpCode.startsWith("2")) {
+                recordFailure("播放请求 curl HTTP " + (httpCode.isEmpty() ? "?" : httpCode)
+                        + " body尾=" + respBody.substring(Math.max(0, respBody.length() - 160)));
+                return null;
+            }
+            if (respBody.isEmpty()) {
+                recordFailure("播放请求 curl HTTP " + httpCode + " 空 body");
+                return null;
+            }
+            if (Boolean.getBoolean("apple.native.diag")) {
+                System.out.println("[Music/Apple] curl http=" + httpCode
+                        + " bodyLen=" + respBody.length());
+            }
+            return respBody;
+        } finally {
+            Files.deleteIfExists(payload);
         }
-        String err;
-        try (var ein = proc.getErrorStream()) {
-            err = new String(ein.readAllBytes(), StandardCharsets.UTF_8);
-        }
-        if (!proc.waitFor(70, java.util.concurrent.TimeUnit.SECONDS)) {
-            proc.destroyForcibly();
-            recordFailure("license curl 超时");
-            return null;
-        }
-        if (proc.exitValue() != 0) {
-            recordFailure("license curl exit=" + proc.exitValue()
-                    + (err.isBlank() ? "" : " stderr=" + err.trim()));
-            return null;
-        }
-        String text = new String(out, StandardCharsets.UTF_8);
-        int sep = text.lastIndexOf('\n');
-        String httpCode = sep >= 0 ? text.substring(sep + 1).trim() : "";
-        String respBody = sep >= 0 ? text.substring(0, sep) : text;
-        if (!httpCode.startsWith("2")) {
-            recordFailure("license curl HTTP " + (httpCode.isEmpty() ? "?" : httpCode)
-                    + " body尾=" + respBody.substring(Math.max(0, respBody.length() - 160)));
-            return null;
-        }
-        if (respBody.isEmpty()) {
-            recordFailure("license curl HTTP " + httpCode + " 空 body");
-            return null;
-        }
-        if (Boolean.getBoolean("apple.native.diag")) {
-            System.out.println("[Music/Apple] license curl http=" + httpCode
-                    + " bodyLen=" + respBody.length());
-        }
-        return respBody;
     }
 
-    // ── 管线四步 ────────────────────────────────────────────────────────────
+    // ── 取流：webplayback → m3u8 → license → 整文件 ────────────────────────
 
-    /** 步骤① webplayback → ctrp256 流 m3u8 URL;失败返回 null(已记录归因)。 */
-    private static String webplaybackStreamUrl(HttpClient client, String token, String mut,
-                                               String songId) throws Exception {        HttpResponse<String> resp = postJson(client, WEBPLAYBACK_URL, token, mut,
-                "{\"salableAdamId\":" + songId + ",\"language\":\"zh-CN\"}");
-        if (resp.statusCode() != 200 || resp.body().contains("failureType")) {
-            recordFailure("webplayback 拒绝(HTTP " + resp.statusCode()
-                    + "): " + describeWebplaybackFailure(resp.body()));
-            return null;
+    /** 一次 webplayback 的结果。streamUrl 非空才算成功。 */
+    static final class WebPlayback {
+        final String streamUrl;
+        final String licenseSongId;
+        final boolean library;
+        final String failure;
+        /** 换主机也不会好（曲目在这个店面不可用）。 */
+        final boolean terminal;
+
+        private WebPlayback(String streamUrl, String licenseSongId, boolean library,
+                            String failure, boolean terminal) {
+            this.streamUrl = streamUrl;
+            this.licenseSongId = licenseSongId;
+            this.library = library;
+            this.failure = failure;
+            this.terminal = terminal;
         }
-        Matcher assets = Pattern.compile("\"assets\"\\s*:\\s*\\[").matcher(resp.body());
-        if (!assets.find()) {
-            recordFailure("webplayback 无 assets");
-            return null;
+
+        static WebPlayback ok(String streamUrl, String licenseSongId, boolean library) {
+            return new WebPlayback(streamUrl, licenseSongId, library, null, false);
         }
-        int start = assets.end() - 1;
-        int i = start + 1;
-        while (i < resp.body().length()) {
-            while (i < resp.body().length()
-                    && (resp.body().charAt(i) == ','
-                        || Character.isWhitespace(resp.body().charAt(i)))) i++;
-            if (i >= resp.body().length() || resp.body().charAt(i) != '{') break;
-            int depth = 0;
-            int objStart = i;
-            for (; i < resp.body().length(); i++) {
-                char c = resp.body().charAt(i);
-                if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) break;
-                }
-            }
-            String obj = resp.body().substring(objStart, Math.min(i + 1, resp.body().length()));
-            if (obj.contains("28:ctrp256")) {
-                Matcher u = Pattern.compile("\"URL\"\\s*:\\s*\"([^\"]+)\"").matcher(obj);
-                return u.find() ? u.group(1).replace("\\/", "/") : null;
-            }
-            i++;
+
+        static WebPlayback fail(String failure, boolean terminal) {
+            return new WebPlayback(null, null, false, failure, terminal);
         }
-        recordFailure("webplayback 无 ctrp256 资产");
-        return null;
+    }
+
+    /** 媒体播放列表里能交给 Widevine 的那一对：物理文件 URL 与 key URI。 */
+    static final class MediaPlaylist {
+        final String mediaUrl;
+        final String keyUri;
+
+        MediaPlaylist(String mediaUrl, String keyUri) {
+            this.mediaUrl = mediaUrl;
+            this.keyUri = keyUri;
+        }
     }
 
     /**
-     * webplayback 拒绝的归因:提 failureType 与 dialog 文案,已知码给行动建议。
-     * 3076 = 曲目在账号店面不可用(区域/版权),这是玩家侧最常见的完整版失败。
+     * 资料库 id（{@code i.} / {@code l.} / {@code r.} / {@code p.}）不能当目录 adam id 送。
+     * 目录 id 是纯数字。
      */
-    private static String describeWebplaybackFailure(String body) {
-        Matcher type = Pattern.compile("\"failureType\"\\s*:\\s*\"?([0-9]+)\"?").matcher(body);
-        String code = type.find() ? type.group(1) : "?";
-        if ("3076".equals(code)) {
-            return "failureType=3076 该曲目在当前店面不可用(账号区 "
-                    + AppleConfigStore.snapshot().storefront + " 与曲目店面/版权不匹配)";
-        }
-        Matcher msg = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]{1,80})").matcher(body);
-        if (msg.find()) return "failureType=" + code + "," + msg.group(1);
-        return "failureType=" + code + "(可能风控/会话过期)";
+    static boolean isLibraryId(String songId) {
+        if (songId == null || songId.length() < 3 || songId.charAt(1) != '.') return false;
+        char kind = songId.charAt(0);
+        return kind == 'i' || kind == 'l' || kind == 'r' || kind == 'p';
     }
 
-    /** 步骤② 流 m3u8 → ISO-23001-7 KID 与物理媒体 URL。 */
-    private static String[] parsePlaylist(HttpClient client, String streamUrl) throws Exception {
-        HttpResponse<String> resp = client.send(HttpRequest.newBuilder(URI.create(streamUrl))
-                        .timeout(Duration.ofSeconds(30)).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
-        String playlist = resp.body();
-        Matcher keyM = Pattern.compile(
-                "#EXT-X-KEY:METHOD=ISO-23001-7,URI=\"(data:;base64,[A-Za-z0-9+/=]+)\"")
-                .matcher(playlist);
-        if (!keyM.find()) {
-            recordFailure("流 m3u8 无 ISO-23001-7 key");
-            return null;
+    /** webplayback 请求体。目录曲目用字符串形式的 salableAdamId，资料库用 universalLibraryId。 */
+    static String playbackBody(String songId) {
+        JsonObject body = new JsonObject();
+        if (isLibraryId(songId)) body.addProperty("universalLibraryId", songId);
+        else body.addProperty("salableAdamId", songId);
+        return body.toString();
+    }
+
+    static String licenseBody(String challengeB64, String keyUri, String licenseSongId, boolean library) {
+        JsonObject body = new JsonObject();
+        body.addProperty("challenge", challengeB64);
+        body.addProperty("key-system", "com.widevine.alpha");
+        body.addProperty("uri", keyUri);
+        body.addProperty("adamId", licenseSongId);
+        body.addProperty("isLibrary", library);
+        body.addProperty("user-initiated", true);
+        return body.toString();
+    }
+
+    /**
+     * 解释一份 webplayback 响应。空的 {@code failureType}（{@code ""}、{@code null}、{@code 0}）
+     * 不是拒绝——成功响应里经常带着这个字段。非空的 failureType 才是拒绝，值按原文报出。
+     */
+    static WebPlayback interpretWebPlayback(int status, String body, String requestedId) {
+        JsonObject json = parseObject(body);
+        if (status != 200) {
+            String code = failureType(json);
+            return WebPlayback.fail("webplayback 拒绝(HTTP " + status + "): "
+                    + describeWebplaybackFailure(code, json), "3076".equals(code));
         }
-        String dataUri = keyM.group(1);
-        String mediaUrl = null;
-        for (String line : playlist.split("\n")) {
-            line = line.trim();
-            if (!line.isEmpty() && !line.startsWith("#")) {
-                mediaUrl = line.startsWith("http") ? line
-                        : streamUrl.substring(0, streamUrl.lastIndexOf('/') + 1) + line;
-                break;
+        if (json == null) {
+            return WebPlayback.fail("webplayback 响应不是 JSON(HTTP 200)", false);
+        }
+        // 非空 failureType 先于资产：空串/null/0 不算拒绝，成功响应里就带着它们。
+        String code = failureType(json);
+        if (!code.isEmpty()) {
+            return WebPlayback.fail("webplayback 拒绝(HTTP 200): "
+                    + describeWebplaybackFailure(code, json), "3076".equals(code));
+        }
+        JsonObject song = firstSong(json);
+        String stream = song == null ? null : selectFlavorUrl(song);
+        if (stream != null) {
+            return WebPlayback.ok(stream, licenseSongId(song, requestedId), isLibraryId(requestedId));
+        }
+        if (song == null) return WebPlayback.fail("webplayback 无 songList", false);
+        return WebPlayback.fail("webplayback 无 ctrp256/ctrp64 资产", false);
+    }
+
+    /**
+     * 从媒体播放列表取出 Widevine 能解的 key URI 和整文件 URL。
+     * FairPlay（{@code skd://}）跳过。优先用分片 URL（BYTERANGE 指向的那个文件，
+     * 不带 Range 头就是整文件），没有分片才退回 EXT-X-MAP。
+     */
+    static MediaPlaylist parseMediaPlaylist(String playlist, String base) {
+        if (playlist == null || playlist.isEmpty()) return null;
+        String keyUri = null;
+        String mapUri = null;
+        String mediaUri = null;
+        for (String raw : playlist.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXT-X-KEY:")) {
+                List<String[]> attributes = hlsAttributes(line.substring("#EXT-X-KEY:".length()));
+                String method = attribute(attributes, "METHOD");
+                String format = attribute(attributes, "KEYFORMAT");
+                String uri = attribute(attributes, "URI");
+                boolean cenc = WIDEVINE_KEY_FORMAT.equals(format) || "ISO-23001-7".equals(method);
+                if (uri != null && cenc && !uri.startsWith("skd://")) keyUri = uri;
+            } else if (line.startsWith("#EXT-X-MAP:")) {
+                String uri = attribute(hlsAttributes(line.substring("#EXT-X-MAP:".length())), "URI");
+                if (uri != null && !uri.isEmpty()) mapUri = uri;
+            } else if (!line.isEmpty() && !line.startsWith("#") && mediaUri == null) {
+                mediaUri = line;
             }
         }
-        if (mediaUrl == null) {
-            recordFailure("流 m3u8 无媒体分片");
-            return null;
+        String chosen = mediaUri != null ? mediaUri : mapUri;
+        if (keyUri == null || chosen == null) return null;
+        return new MediaPlaylist(absoluteUrl(chosen, base), keyUri);
+    }
+
+    private static WebPlayback requestWebPlayback(HttpClient client, String token, String mut,
+                                                  String songId) throws Exception {
+        String body = playbackBody(songId);
+        String last = null;
+        for (String url : new String[]{WEBPLAYBACK_URL, WEBPLAYBACK_FALLBACK_URL}) {
+            HttpResponse<String> resp = null;
+            IOException transport = null;
+            try {
+                resp = postJson(client, url, token, mut, body);
+            } catch (InterruptedException interrupted) {
+                throw interrupted;
+            } catch (IOException error) {
+                transport = error;
+            }
+            int status;
+            String answered;
+            if (resp == null) {
+                answered = curlPostJson(url, token, mut, body);
+                if (answered == null) {
+                    last = "webplayback 连接失败: "
+                            + (transport == null ? "curl 无响应" : transport.getMessage());
+                    continue;
+                }
+                status = 200;
+            } else {
+                status = resp.statusCode();
+                answered = resp.body();
+            }
+            WebPlayback parsed = interpretWebPlayback(status, answered, songId);
+            if (parsed.streamUrl != null || parsed.terminal) return parsed;
+            last = parsed.failure;
         }
-        return new String[]{dataUri, mediaUrl};
+        return WebPlayback.fail(last == null ? "webplayback 无响应" : last, false);
     }
 
     /** 全管线:下载+解密+重封装,返回经典 m4a 字节;失败返回 null(已记录归因)。 */
     private static byte[] fetchEncryptedFmp4AndAssemble(HttpClient client, String token,
                                                         String mut, String songId,
                                                         byte[] wvd) throws Exception {
-        String streamUrl = webplaybackStreamUrl(client, token, mut, songId);
-        if (streamUrl == null) return null;
-        HttpResponse<String> plResp = client.send(
-                HttpRequest.newBuilder(URI.create(streamUrl))
-                        .timeout(Duration.ofSeconds(30)).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
-        String playlist = plResp.body();
-        Matcher keyM = Pattern.compile(
-                "#EXT-X-KEY:METHOD=ISO-23001-7,URI=\"(data:;base64,[A-Za-z0-9+/=]+)\"")
-                .matcher(playlist);
-        if (!keyM.find()) {
-            recordFailure("流 m3u8 无 ISO-23001-7 key");
+        WebPlayback playback = requestWebPlayback(client, token, mut, songId);
+        if (playback.streamUrl == null) {
+            recordFailure(playback.failure);
             return null;
         }
-        String dataUri = keyM.group(1);
-        String mediaUrl = null;
-        for (String line : playlist.split("\n")) {
-            line = line.trim();
-            if (!line.isEmpty() && !line.startsWith("#")) {
-                mediaUrl = line.startsWith("http") ? line
-                        : streamUrl.substring(0, streamUrl.lastIndexOf('/') + 1) + line;
-                break;
-            }
+        HttpResponse<String> plResp = client.send(
+                HttpRequest.newBuilder(URI.create(playback.streamUrl))
+                        .timeout(Duration.ofSeconds(30))
+                        .header("User-Agent", AppleHttp.USER_AGENT)
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        if (plResp.statusCode() != 200) {
+            recordFailure("流 m3u8 HTTP " + plResp.statusCode());
+            return null;
         }
-        if (mediaUrl == null) {
-            recordFailure("流 m3u8 无媒体分片");
+        MediaPlaylist playlist = parseMediaPlaylist(plResp.body(), playback.streamUrl);
+        if (playlist == null) {
+            recordFailure(plResp.body().contains("skd://")
+                    ? "流是 FairPlay(skd)，Widevine 解不开"
+                    : "流 m3u8 无 ISO-23001-7 key 或媒体文件");
+            return null;
+        }
+        String dataUri = playlist.keyUri;
+        int comma = dataUri.indexOf(',');
+        if (comma < 0 || comma == dataUri.length() - 1) {
+            recordFailure("Widevine key URI 没有 key id");
+            return null;
+        }
+        byte[] kid;
+        try {
+            kid = Base64.getDecoder().decode(dataUri.substring(comma + 1));
+        } catch (IllegalArgumentException bad) {
+            recordFailure("Widevine key id 不是 base64");
             return null;
         }
 
         AppleWidevineCdm cdm = AppleWidevineCdm.fromWvd(wvd, 1);
-        byte[] kid = Base64.getDecoder().decode(dataUri.substring(dataUri.indexOf(',') + 1));
         byte[] challenge = cdm.buildLicenseChallenge(
                 AppleWidevineCdm.reconstructPsshInitData(kid),
                 System.currentTimeMillis() / 1000L);
-        String licBody = "{\"challenge\":\""
-                + Base64.getEncoder().encodeToString(challenge)
-                + "\",\"key-system\":\"com.widevine.alpha\",\"uri\":\"" + dataUri
-                + "\",\"adamId\":\"" + songId + "\",\"isLibrary\":false,\"user-initiated\":true}";
-        // license 交换与 webplayback 同主机:JVM HttpClient 直连(实测可过)。curl 仅在
-        // JVM 路径异常时兜底;两条路径的响应码与 body 尾巴都写进归因,不留「无响应」盲区。
+        String licBody = licenseBody(Base64.getEncoder().encodeToString(challenge),
+                dataUri, playback.licenseSongId, playback.library);
         String lic = null;
         int licCode = -1;
         try {
@@ -368,9 +468,9 @@ public final class AppleNativeEngine {
             licCode = licResp.statusCode();
             if (licCode == 200 && !licResp.body().isEmpty()) lic = licResp.body();
         } catch (IOException | InterruptedException transportError) {
-            if (transportError instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            // 中断位不在这里重新置上：HttpClient 抛 InterruptedException 时位已经被清掉，
+            // 再置回去会让后面的 FileChannel.lock 抛 FileLockInterruptionException，
+            // 这首歌的解码永远起不来。真正的取消看 PlayThread.cancelled。
             recordFailure("license JVM 直连异常: " + transportError.getMessage());
         }
         if (lic == null) {
@@ -378,22 +478,36 @@ public final class AppleNativeEngine {
             lic = curlPostJson(LICENSE_URL, token, mut, licBody);
         }
         if (lic == null) return null;
-        Matcher stM = Pattern.compile("\"status\"\\s*:\\s*([0-9]+)").matcher(lic);
-        int status = stM.find() ? Integer.parseInt(stM.group(1)) : -1;
-        Matcher licM = Pattern.compile("\"license\"\\s*:\\s*\"([^\"]+)\"").matcher(lic);
-        if (status != 0 || !licM.find()) {
+        JsonObject licJson = parseObject(lic);
+        int status = -1;
+        if (licJson != null && licJson.has("status") && licJson.get("status").isJsonPrimitive()) {
+            try {
+                status = licJson.get("status").getAsInt();
+            } catch (RuntimeException ignored) {
+                status = -1;
+            }
+        }
+        String licenseText = text(licJson, "license");
+        if (status != 0 || licenseText.isEmpty()) {
+            String code = failureType(licJson);
             recordFailure("license 被拒(status=" + status
+                    + (code.isEmpty() ? "" : ",failureType=" + code)
                     + ";每曲一次性,重复交换/风控都会拒)");
             return null;
         }
-        Map<String, String> keys = cdm.parseLicense(Base64.getDecoder().decode(licM.group(1)));
-        String keyHex = keys.values().iterator().next();
-        byte[] key = hexToBytes(keyHex);
+        Map<String, String> keys = cdm.parseLicense(Base64.getDecoder().decode(licenseText));
+        if (keys.isEmpty()) {
+            recordFailure("license 里没有内容密钥");
+            return null;
+        }
+        byte[] key = hexToBytes(keys.values().iterator().next());
 
-        // 下载整文件(单物理文件 BYTERANGE)
         HttpResponse<byte[]> media = client.send(
-                HttpRequest.newBuilder(URI.create(mediaUrl))
-                        .timeout(Duration.ofMinutes(3)).GET().build(),
+                HttpRequest.newBuilder(URI.create(playlist.mediaUrl))
+                        .timeout(Duration.ofMinutes(3))
+                        .header("User-Agent", AppleHttp.USER_AGENT)
+                        .header("x-apple-music-user-token", mut)
+                        .GET().build(),
                 HttpResponse.BodyHandlers.ofByteArray());
         if (media.statusCode() != 200) {
             recordFailure("媒体下载 HTTP " + media.statusCode());
@@ -407,6 +521,139 @@ public final class AppleNativeEngine {
         // 解密由 assemble 内部按 fragment 完成(含 subsample);这里不要再过一次
         // decryptInPlace —— CTR 重复异或等于把明文重新加密,产物结构正确但音频是噪声。
         return AppleSongAssembler.assemble(fmp4, key);
+    }
+
+    private static String describeWebplaybackFailure(String code, JsonObject json) {
+        if (code == null || code.isEmpty()) code = "?";
+        if ("3076".equals(code)) {
+            return "failureType=3076 该曲目在当前店面不可用(账号区 "
+                    + AppleConfigStore.snapshot().storefront + " 与曲目店面/版权不匹配)";
+        }
+        if ("-1".equals(code)) {
+            return "failureType=-1 会话未被接受(请到音源页重新导入 music.apple.com 的 cookies)";
+        }
+        String message = text(json, "message");
+        if (message.isEmpty()) message = text(json, "customerMessage");
+        if (!message.isEmpty()) {
+            return "failureType=" + code + "," + message.substring(0, Math.min(80, message.length()));
+        }
+        return "failureType=" + code + "(可能风控/会话过期)";
+    }
+
+    /** 非空才算拒绝。空串、null、0 都是成功响应里的占位。 */
+    private static String failureType(JsonObject json) {
+        if (json == null || !json.has("failureType") || json.get("failureType").isJsonNull()) return "";
+        JsonElement value = json.get("failureType");
+        if (!value.isJsonPrimitive()) return "";
+        String text;
+        try {
+            text = value.getAsString().trim();
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+        if (text.isEmpty() || "0".equals(text) || "null".equalsIgnoreCase(text)) return "";
+        return text;
+    }
+
+    private static JsonObject firstSong(JsonObject json) {
+        if (!json.has("songList") || !json.get("songList").isJsonArray()) return null;
+        JsonArray songs = json.getAsJsonArray("songList");
+        if (songs.isEmpty() || !songs.get(0).isJsonObject()) return null;
+        return songs.get(0).getAsJsonObject();
+    }
+
+    private static String selectFlavorUrl(JsonObject song) {
+        if (!song.has("assets") || !song.get("assets").isJsonArray()) return null;
+        String fallback = null;
+        for (JsonElement element : song.getAsJsonArray("assets")) {
+            if (!element.isJsonObject()) continue;
+            JsonObject asset = element.getAsJsonObject();
+            String flavor = text(asset, "flavor");
+            String url = text(asset, "URL");
+            if (url.isEmpty()) continue;
+            if (FLAVOR_256.equals(flavor)) return url;
+            if (FLAVOR_64.equals(flavor) && fallback == null) fallback = url;
+        }
+        return fallback;
+    }
+
+    private static String licenseSongId(JsonObject song, String requested) {
+        if (song != null && song.has("songId") && !song.get("songId").isJsonNull()
+                && song.get("songId").isJsonPrimitive()) {
+            String id = song.get("songId").getAsString().trim();
+            if (!id.isEmpty()) return id;
+        }
+        return requested == null ? "" : requested;
+    }
+
+    private static JsonObject parseObject(String body) {
+        if (body == null || body.isBlank()) return null;
+        try {
+            JsonElement parsed = JsonParser.parseString(body);
+            return parsed != null && parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String text(JsonObject json, String key) {
+        if (json == null || !json.has(key) || json.get(key).isJsonNull() || !json.get(key).isJsonPrimitive()) {
+            return "";
+        }
+        try {
+            return json.get(key).getAsString();
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    /** HLS 标签的 NAME=VALUE。引号里的逗号属于值。 */
+    private static List<String[]> hlsAttributes(String line) {
+        List<String[]> found = new ArrayList<>();
+        String rest = line == null ? "" : line.trim();
+        while (!rest.isEmpty()) {
+            int eq = rest.indexOf('=');
+            if (eq <= 0) break;
+            String name = rest.substring(0, eq).trim();
+            String tail = rest.substring(eq + 1);
+            String value;
+            if (tail.startsWith("\"")) {
+                int end = tail.indexOf('"', 1);
+                if (end < 0) {
+                    value = tail.substring(1);
+                    rest = "";
+                } else {
+                    value = tail.substring(1, end);
+                    rest = tail.substring(end + 1);
+                    if (rest.startsWith(",")) rest = rest.substring(1);
+                }
+            } else {
+                int comma = tail.indexOf(',');
+                if (comma < 0) {
+                    value = tail;
+                    rest = "";
+                } else {
+                    value = tail.substring(0, comma);
+                    rest = tail.substring(comma + 1);
+                }
+            }
+            found.add(new String[]{name, value});
+        }
+        return found;
+    }
+
+    private static String attribute(List<String[]> attributes, String name) {
+        for (String[] pair : attributes) {
+            if (name.equals(pair[0])) return pair[1];
+        }
+        return null;
+    }
+
+    private static String absoluteUrl(String url, String base) {
+        if (url.startsWith("http://") || url.startsWith("https://")) return url;
+        int slash = base == null ? -1 : base.lastIndexOf('/');
+        if (slash < 0) return url;
+        return base.substring(0, slash + 1) + url;
     }
 
     /** curl 可执行解析:PATH → System32(Win10+ 自带)→ Git for Windows。找不到返回 null。 */
