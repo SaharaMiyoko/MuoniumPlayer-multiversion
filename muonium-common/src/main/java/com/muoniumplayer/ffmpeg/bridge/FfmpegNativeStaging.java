@@ -133,7 +133,7 @@ final class FfmpegNativeStaging {
         if (Files.isSymbolicLink(lockPath)) throw new IOException("Symbolic link is not allowed in native staging path: " + lockPath);
         try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-             FileLock ignored = channel.lock()) {
+             FileLock ignored = NativeFileLocks.lock(channel)) {
             for (EmbeddedEntry entry : entries) {
                 stageEmbeddedEntry(target, entry, opener);
             }

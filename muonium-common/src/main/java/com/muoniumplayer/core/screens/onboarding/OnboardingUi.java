@@ -464,6 +464,12 @@ public final class OnboardingUi {
                     centerX, centerY, color);
         } else if (platform == MusicPlatform.BODIAN) {
             drawBrandIcon("点", FontManager.pf18bold, centerX, centerY, color);
+        } else if (platform == MusicPlatform.SPOTIFY) {
+            drawBrandIcon(MusicBrandIcons.SPOTIFY_MONOGRAM, FontManager.pf18bold,
+                    centerX, centerY, color);
+        } else if (platform == MusicPlatform.APPLE) {
+            drawBrandIcon(MusicBrandIcons.APPLE_MONOGRAM, FontManager.pf18bold,
+                    centerX, centerY, color);
         } else {
             drawPartyIcon(PartyIcons.RADIO, centerX, centerY, box, color);
         }

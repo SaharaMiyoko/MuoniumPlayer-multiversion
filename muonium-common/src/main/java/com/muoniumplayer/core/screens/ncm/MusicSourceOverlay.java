@@ -253,8 +253,8 @@ public final class MusicSourceOverlay extends NcmSheet {
      * 是一条完整的 3 列光栅。旧版七张 67px 的大卡加三行分组标题加两行页脚开关，目标高度
      * 750 上下，一屏根本放不下；压成方格之后整页 ~560，绝大多数视口不再需要滚动。</p>
      *
-     * <p>格子按行主序排：上两行是官方源（第一行网易云/QQ/酷狗，第二行 YouTube/B站/汽水，
-     * 第三行 Spotify/Apple/GD），第四行 LX。选中的格子整块铺品牌色，扫一眼就知道现在用着谁。</p>
+     * <p>格子按行主序排：第一行网易云/QQ/波点，第二行酷狗/YouTube/哔哩哔哩，
+     * 第三行汽水/Spotify/Apple，第四行 GD 与自定义源。选中的格子整块铺品牌色。</p>
      */
     private void showOverview() {
         page = PAGE_OVERVIEW;
@@ -455,7 +455,8 @@ public final class MusicSourceOverlay extends NcmSheet {
             // 明度上已经相当接近，过渡是连续的，不会再有布尔切换那一帧的色跳。
             note.setColor(mix(NCMScreen.getColor(NCMScreen.ColorType.SECONDARY_TEXT),
                     mix(platform.getBrandColor(), 0xFFFFFF, .78), pickedProgress[0]));
-            note.setMaxWidth(Math.max(1, card.getWidth() - CELL_TEXT_LEFT - 10.0));
+            note.setMaxWidth(Math.max(1, card.getWidth() - CELL_TEXT_LEFT
+                    - cornerReserve(platform, pickedProgress[0]) - (qishui ? 12.0 : 0.0)));
             note.setWidthLimitType(LabelWidget.WidthLimitType.TRIM_TO_WIDTH);
             note.setPosition(qishui ? CELL_TEXT_LEFT + 12.0 : CELL_TEXT_LEFT, inkTop(note, 68.0));
         });
@@ -472,7 +473,11 @@ public final class MusicSourceOverlay extends NcmSheet {
             });
         }
 
-        checkBadge(card, picked, platform::getBrandColor, () -> card.getWidth() - 19.0,
+        final int corners = cornerCount(platform);
+        checkBadge(card, picked, platform::getBrandColor,
+                () -> card.getWidth() - (corners == 0 ? 19.0
+                        : 6.0 + (CELL_CORNER + 4.0) * corners + 15.0),
+                () -> 16.0,
                 () -> pickedProgress[0]);
 
         if (platform == MusicPlatform.YOUTUBE) {
@@ -501,14 +506,22 @@ public final class MusicSourceOverlay extends NcmSheet {
         }
     }
 
-    /** 名字行右端的让位宽度：角标钮（YouTube 两颗）> 勾标 > 无。勾标让位随补间连续变化。 */
+    /** 右上角入口圆钮的颗数。勾标要排在它们左边，不能叠在同一块上。 */
+    private static int cornerCount(final MusicPlatform platform) {
+        if (platform == MusicPlatform.YOUTUBE) return 2;
+        if (platform == MusicPlatform.SPOTIFY || platform == MusicPlatform.APPLE
+                || platform == MusicPlatform.BODIAN) return 1;
+        return 0;
+    }
+
+    /** 名字行右端的让位宽度：角标钮 + 选中勾。勾标让位随补间连续变化。 */
     private double cornerReserve(final MusicPlatform platform, final double pickedProgress) {
-        double badgeReserve = 12.0 + 18.0 * pickedProgress;
-        if (platform == MusicPlatform.YOUTUBE) return CELL_CORNER * 2 + 4.0 + 8.0;
-        if (platform == MusicPlatform.SPOTIFY) return CELL_CORNER + 8.0;
-        if (platform == MusicPlatform.APPLE) return CELL_CORNER + 8.0;
-        if (platform == MusicPlatform.BODIAN) return CELL_CORNER + 8.0;
-        return badgeReserve;
+        int corners = cornerCount(platform);
+        double buttons = corners == 0 ? 0.0 : 6.0 + (CELL_CORNER + 4.0) * corners - 4.0;
+        double check = 22.0 * pickedProgress;
+        double gap = corners > 0 && pickedProgress > 0.01 ? 6.0 : 0.0;
+        if (corners == 0) return 12.0 + 18.0 * pickedProgress;
+        return buttons + gap + check + 8.0;
     }
 
     /**
@@ -2115,7 +2128,7 @@ public final class MusicSourceOverlay extends NcmSheet {
      */
     private void checkBadge(final Card card, final BooleanSupplier picked, final IntSupplier tint,
                             final java.util.function.DoubleSupplier centerX) {
-        checkBadge(card, picked, tint, centerX, null);
+        checkBadge(card, picked, tint, centerX, null, null);
     }
 
     /**
@@ -2127,6 +2140,7 @@ public final class MusicSourceOverlay extends NcmSheet {
      */
     private void checkBadge(final Card card, final BooleanSupplier picked, final IntSupplier tint,
                             final java.util.function.DoubleSupplier centerX,
+                            final java.util.function.DoubleSupplier centerY,
                             final java.util.function.DoubleSupplier progress) {
         final Panel layer = veil(card, () -> progress == null
                 ? (picked.getAsBoolean() ? 1.0 : 0.0)
@@ -2141,9 +2155,10 @@ public final class MusicSourceOverlay extends NcmSheet {
             double size = 22.0 * scale;
             badge.setRadius(size * .5);
             badge.setBounds(size, size);
-            // 徽标缩放绕自己的中心做：右缘仍钉在 centerX，中心点不随缩放漂移。
-            badge.setPosition(centerX.getAsDouble() - size * .5,
-                    layer.getHeight() * .5 - size * .5);
+            // 方格里勾标钉在右上（和角标钮同一行），横卡仍垂直居中。
+            // 以前方格也走垂直居中，勾会压在平台名和状态那两行字上。
+            double cy = centerY == null ? layer.getHeight() * .5 : centerY.getAsDouble();
+            badge.setPosition(centerX.getAsDouble() - size * .5, cy - size * .5);
             badge.setColor(0xFFFFFF);
         });
         icon(badge, PartyIcons.CHECK, ICON_M, () -> badge.getWidth() * .5,
@@ -2169,66 +2184,41 @@ public final class MusicSourceOverlay extends NcmSheet {
         };
     }
 
+    /**
+     * 方格副标题。格子只有大约一百像素宽，长说明会被裁成半句，看起来像坏掉的排版。
+     * 这里只留状态，细节放在角标打开的账号页里。
+     */
     private String accountLine(final MusicPlatform platform) {
-        if (platform == MusicPlatform.BODIAN) {
-            return NeteaseMusicService.isLoggedIn(platform)
-                    ? "已登录 · " + NeteaseMusicService.getAccountName(platform)
-                    : "未登录 · 搜索、播放与推荐可用，登录后管理歌单";
-        }
-        if (platform == MusicPlatform.YOUTUBE) {
-            return "无需登录 · 搜索并播放 YouTube 音频";
-        }
+        if (platform == MusicPlatform.YOUTUBE) return "无需登录";
         if (platform == MusicPlatform.BILIBILI) {
-            if (NeteaseMusicService.isLoggedIn(platform)) {
-                return "已登录 · " + NeteaseMusicService.getAccountName(platform);
-            }
-            // 匿名就能搜与播，这一点不能写成「未登录不可用」；扫码换来的则是字幕歌词和收藏夹。
-            return "未登录 · 可搜索播放，扫码后解锁歌词与收藏夹";
+            return NeteaseMusicService.isLoggedIn(platform)
+                    ? loggedInLine(platform) : "未登录 · 可搜索";
         }
         if (platform == MusicPlatform.QISHUI) {
-            // 平台不支持先把话说死：签名后端只有 Windows 包（签名器是 Windows 客户端里的
-            // 原生模块），别的系统装不了也跑不了。搜索与试听仍可用——匿名 H5 接口不经过后端。
-            if (!QishuiCompanionDownload.supportedPlatform()) {
-                return "完整版仅支持 Windows · 本平台可搜索与试听";
-            }
+            if (!QishuiCompanionDownload.supportedPlatform()) return "完整版仅支持 Windows";
             if (!QishuiBackend.peekAvailable()) {
-                return QishuiBackend.hasProbed()
-                        ? "仅试听 · 后端未就绪时会自动重试"
-                        : "正在连接 · 后端就绪后可播放完整版";
+                return QishuiBackend.hasProbed() ? "仅试听 · 后端未就绪" : "正在连接后端";
             }
-            // 完整版的 Cookie 实际由后端持有(签名代理必须带它转发)。登录工具导入的凭据
-            // 只落在本机后端时,模组会话库是空的——这时绝不能显示「未登录」误导用户重登。
-            if (NeteaseMusicService.isLoggedIn(platform)) {
-                return "已登录 · " + NeteaseMusicService.getAccountName(platform);
-            }
-            if (QishuiBackend.peekHasCookie()) {
-                return "已登录 · 凭据在本机签名后端";
-            }
-            return "未登录 · 可试听；导入 Cookie 后播放完整版";
+            if (NeteaseMusicService.isLoggedIn(platform)) return loggedInLine(platform);
+            if (QishuiBackend.peekHasCookie()) return "已登录 · 本机后端";
+            return "未登录 · 可试听";
         }
         if (platform == MusicPlatform.SPOTIFY) {
-            if (NeteaseMusicService.isLoggedIn(platform)) {
-                return "已登录 · " + NeteaseMusicService.getAccountName(platform);
-            }
-            // 与 B 站同理：不能把「未登录」写成不可用——搜索本来就不需要登录。
-            return SpotifyMusicService.isConfigured()
-                    ? "未登录 · 已配置，开浏览器授权后可浏览本人歌单"
-                    : "未登录 · 元数据源，搜索无需登录，登录需自备 Client ID";
+            if (NeteaseMusicService.isLoggedIn(platform)) return loggedInLine(platform);
+            return SpotifyMusicService.isConfigured() ? "未登录 · 待授权" : "未登录 · 可搜索";
         }
         if (platform == MusicPlatform.APPLE) {
-            // 与 Spotify 同理：目录搜索公开，登录只是账号能力；gamdl 是完整版的另一条腿，
-            // 完整版能力由本机引擎承担，这里只说账号与能力边界。
-            if (NeteaseMusicService.isLoggedIn(platform)) {
-                return "已登录 · 本人歌单与逐词歌词已解锁";
-            }
+            if (NeteaseMusicService.isLoggedIn(platform)) return "已登录 · 可播完整版";
             return com.muoniumplayer.core.ncm.apple.AppleMusicService.isConfigured()
-                    ? "cookies 已导入 · 待验证或已过期，重新导入即可"
-                    : "未登录 · 搜索无需登录，cookies 换来本人歌单与逐词歌词";
+                    ? "cookies 待重新导入" : "未登录 · 可搜索";
         }
-        if (NeteaseMusicService.isLoggedIn(platform)) {
-            return "已登录 · " + NeteaseMusicService.getAccountName(platform);
-        }
-        return "未登录 · 可搜索与播放，会员曲目需登录";
+        if (NeteaseMusicService.isLoggedIn(platform)) return loggedInLine(platform);
+        return "未登录 · 可搜索";
+    }
+
+    private static String loggedInLine(final MusicPlatform platform) {
+        String name = NeteaseMusicService.getAccountName(platform);
+        return name == null || name.isBlank() ? "已登录" : "已登录 · " + name;
     }
 
     private boolean isGdActive() {
