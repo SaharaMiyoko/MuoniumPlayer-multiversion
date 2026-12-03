@@ -74,14 +74,30 @@ class AppleWebPlaybackStaticTest {
     }
 
     @Test
-    @DisplayName("目录 id 用带引号的 salableAdamId，资料库 id 改走 universalLibraryId")
+    @DisplayName("目录 id 的 salableAdamId 是 JSON 数字；字符串只作 1010 的备用；资料库走 universalLibraryId")
     void requestBodyMatchesTheIdKind() {
-        assertEquals("{\"salableAdamId\":\"1440833098\"}",
+        assertEquals("{\"salableAdamId\":1440833098}",
                 AppleNativeEngine.playbackBody("1440833098"));
+        assertEquals("{\"salableAdamId\":\"1440833098\"}",
+                AppleNativeEngine.playbackBody("1440833098", false));
         assertEquals("{\"universalLibraryId\":\"i.library\"}",
                 AppleNativeEngine.playbackBody("i.library"));
         assertTrue(AppleNativeEngine.isLibraryId("l.1"));
         assertFalse(AppleNativeEngine.isLibraryId("1440833098"));
+        assertTrue(AppleNativeEngine.isDecimalId("1440833098"));
+        assertFalse(AppleNativeEngine.isDecimalId("0144"));
+    }
+
+    @Test
+    @DisplayName("1010 要说明是商店没收到可售编号，并带上 Apple 的原文")
+    void noSalableAdamIdIsExplained() {
+        AppleNativeEngine.WebPlayback parsed = AppleNativeEngine.interpretWebPlayback(200,
+                "{\"failureType\":\"1010\",\"customerMessage\":\"MZFinance.NoSalableAdamId_message\"}",
+                "1440833098");
+        assertNull(parsed.streamUrl);
+        assertTrue(parsed.failure.contains("failureType=1010"), parsed.failure);
+        assertTrue(parsed.failure.contains("MZFinance.NoSalableAdamId_message"), parsed.failure);
+        assertFalse(parsed.terminal);
     }
 
     @Test
